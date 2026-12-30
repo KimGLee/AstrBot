@@ -524,7 +524,6 @@ class SubAgentService:
         if task is None or task.done():
             task = asyncio.create_task(self._drive(agent, caller))
             self._workers[agent.agent_id] = task
-            active_event_registry.register_background_task(caller.event, task)
 
             def completed(done: asyncio.Task[None]) -> None:
                 if (
@@ -544,6 +543,7 @@ class SubAgentService:
                 cleanup.add_done_callback(self._cleanup_tasks.discard)
 
             task.add_done_callback(completed)
+        active_event_registry.register_background_task(caller.event, task)
 
     def _stop_pending(self, agent: AgentRecord, state: AgentState, error: str) -> None:
         """Terminate accepted inputs without resetting or discarding the conversation.
@@ -789,6 +789,12 @@ class SubAgentService:
                 await self.store.save(agent)
             elif any(item.state == AgentState.PENDING for item in agent.turns):
                 self._schedule(agent, self._callers.get(agent.scope, caller))
+                # A replacement driver also needs the files of earlier queued inputs.
+                for item in agent.turns:
+                    if item.state == AgentState.PENDING:
+                        queued = self._task_callers.get((agent.agent_id, item.turn_id))
+                        if queued is not None:
+                            self._schedule(agent, queued)
 
     async def close(self) -> None:
         """Stop active executions, flush records, then close agent runtime resources."""

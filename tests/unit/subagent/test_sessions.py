@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,6 +27,7 @@ from astrbot.core.astr_agent_runtime.tools.subagent import (
     SpawnAgentTool,
     WaitAgentTool,
 )
+from astrbot.core.platform.astr_message_event import AstrMessageEvent, event_context
 
 
 @pytest.mark.asyncio
@@ -160,6 +162,51 @@ async def test_same_agent_inputs_are_serial_and_wait_timeout_does_not_cancel(
         "Second",
     ]
     assert len(env.store.get(agent["agent_id"], env.scope).turns) == 2
+
+
+@pytest.mark.asyncio
+async def test_busy_agent_can_read_follow_up_file_after_event_exit(
+    environment, tmp_path
+):
+    env = environment
+    env.memory.release = asyncio.Event()
+    root = replace(env.root, send_to_user=False)
+    with event_context(root.event):
+        agent = await env.service.spawn(
+            root, [{"type": "plain", "text": "First"}], runtime="memory"
+        )
+    conversation_id, _ = await asyncio.wait_for(env.memory.started.get(), 1)
+    worker = env.service._workers[agent["agent_id"]]
+    session = env.memory.handles[conversation_id]
+    execute = session.execute_turn
+    recordings = []
+
+    async def read_recording(turn):
+        recordings.append(Path(turn.input.content[0].source).read_bytes())
+        return await execute(turn)
+
+    session.execute_turn = read_recording
+    event = AstrMessageEvent(
+        "Follow-up",
+        env.event.message_obj,
+        env.event.platform_meta,
+        env.event.session.session_id,
+    )
+    recording = tmp_path / "voice.wav"
+    recording.write_bytes(b"voice")
+    with event_context(event):
+        event.track_temporary_local_file(str(recording))
+        reply = await env.service.send(
+            replace(root, event=event),
+            agent["agent_id"],
+            [{"type": "file", "path": str(recording)}],
+        )
+        assert reply["accepted"]
+
+    env.memory.release.set()
+    await asyncio.wait_for(worker, 2)
+    assert recordings == [b"voice"]
+    assert not recording.exists()
 
 
 @pytest.mark.asyncio

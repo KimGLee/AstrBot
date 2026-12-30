@@ -203,6 +203,44 @@ async def test_event_context_defers_temp_file_cleanup(event, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_shared_worker_keeps_files_without_transferring_stop_ownership(
+    event, tmp_path
+):
+    registry = active_event_registry
+    source = AstrMessageEvent(
+        "Follow-up", event.message_obj, event.platform_meta, event.session_id
+    )
+    original, forwarded = tmp_path / "original.wav", tmp_path / "forwarded.wav"
+    original.touch()
+    forwarded.touch()
+    worker = asyncio.create_task(asyncio.Event().wait())
+    other = asyncio.create_task(asyncio.Event().wait())
+    try:
+        with event_context(event):
+            event.track_temporary_local_file(str(original))
+            registry.register_background_task(event, worker)
+        with event_context(source):
+            source.track_temporary_local_file(str(forwarded))
+            registry.register_background_task(source, worker)
+            registry.register_background_task(source, worker)
+            registry.register_background_task(source, other)
+
+        umo = event.unified_msg_origin
+        assert registry.request_agent_stop_all(umo, exclude=event) == 1
+        await asyncio.wait_for(asyncio.gather(other, return_exceptions=True), 1)
+        assert other.cancelled() and not worker.done()
+        assert original.exists() and forwarded.exists()
+        assert registry.request_agent_stop_all(umo) == 1
+        await asyncio.wait_for(asyncio.gather(worker, return_exceptions=True), 1)
+        assert worker.cancelled()
+        assert not original.exists() and not forwarded.exists()
+    finally:
+        worker.cancel()
+        other.cancel()
+        await asyncio.gather(worker, other, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_task_cancellation_finishes_event(event, frames):
     """Close the root when an awaited event task is actually cancelled.
 

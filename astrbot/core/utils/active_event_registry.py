@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from weakref import WeakSet
 
 from astrbot import logger
 
@@ -26,6 +27,9 @@ class ActiveEventRegistry:
             str, dict[asyncio.Task[None], AstrMessageEvent]
         ] = defaultdict(dict)
         self._background_cancel_requested: set[asyncio.Task[None]] = set()
+        self._shared_file_events: dict[
+            asyncio.Task[None], WeakSet[AstrMessageEvent]
+        ] = defaultdict(WeakSet)
         self._pending_temp_cleanup: set[AstrMessageEvent] = set()
 
     def register(self, event: AstrMessageEvent) -> None:
@@ -97,11 +101,11 @@ class ActiveEventRegistry:
     ) -> None:
         """Track a background task independently of its foreground execution.
 
-        The registry retains the task and its owner by unified message origin
-        until completion. An already stopped owner causes immediate cancellation.
+        The first registration owns cancellation. Later events sharing the same
+        worker only need their temporary files to survive until it finishes.
 
         Args:
-            event: Event that owns the task and its shared stop signal.
+            event: Event supplying input to the task.
             task: Background execution task to retain and remove on completion.
 
         Returns:
@@ -110,6 +114,13 @@ class ActiveEventRegistry:
         if task.done():
             return
         umo = event.unified_msg_origin
+        owner = self._background_tasks[umo].get(task)
+        if owner is not None:
+            if owner is not event:
+                self._shared_file_events[task].add(event)
+            elif self.get_background_stop_signal(event).is_set():
+                self.cancel_background_task(task)
+            return
         self._background_tasks[umo][task] = event
 
         def remove_task(done_task: asyncio.Task[None]) -> None:
@@ -119,11 +130,9 @@ class ActiveEventRegistry:
                 if not tasks:
                     del self._background_tasks[umo]
             self._background_cancel_requested.discard(done_task)
-            if event in self._pending_temp_cleanup and not self.has_background_tasks(
-                event
-            ):
-                self._pending_temp_cleanup.discard(event)
-                event.cleanup_temporary_local_files()
+            for source in (event, *self._shared_file_events.pop(done_task, ())):
+                if source in self._pending_temp_cleanup:
+                    self.cleanup_or_defer_temp_files(source)
 
         task.add_done_callback(remove_task)
         if self.get_background_stop_signal(event).is_set():
@@ -140,7 +149,14 @@ class ActiveEventRegistry:
         Args:
             event: Event exiting its outermost ``event_context()``.
         """
-        if self.has_background_tasks(event):
+        # Only retain a shared input strongly if it actually has files at exit.
+        if self.has_background_tasks(event) or (
+            getattr(event, "_temporary_local_files", ())
+            and any(
+                event in self._shared_file_events.get(task, ())
+                for task in self._background_tasks.get(event.unified_msg_origin, ())
+            )
+        ):
             self._pending_temp_cleanup.add(event)
             return
         self._pending_temp_cleanup.discard(event)
